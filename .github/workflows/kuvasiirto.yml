@@ -1,0 +1,157 @@
+name: Vanhat kuvat julkaisuun
+# ks1 (1.12.2026, Samuli: "Tehdään 1"): säilöön jäävät vain viimeisten PAIVAT vuorokauden kuvat. Vanhemmat kuvat pakataan
+# GitHubin julkaisuun (Releases), yksi julkaisu kuukautta kohden: kuvat-YYYY-MM, tiedostot img-PPPPKKPP-PPPPKKPP.tar (+ .sha256)
+# ja kuukauden merkinnät labels-YYYY-MM.csv. Paketti ladataan takaisin ja tarkistetaan (sha256 ja tiedostolista) ennen kuin
+# kuvat poistetaan säilöstä. Lopuksi historia korvataan yhdellä commitilla (kuten Tiesää-arkiston tiivistys), jotta säilö pienenee.
+# - Yön kelaus (kelisivu) näyttää 21 yötä suoraan tästä säilöstä → PAIVAT vähintään 23.
+# - Merkinnät (data/) jäävät säilöön kokonaan.
+# - Julkaisun tagi osoittaa tyhjään committiin, jotta tagi ei pidä vanhoja kuvia säilössä.
+# - Älä tee tähän säilöön PR:iä: GitHub säilyttää PR:n viitteen ja sen historian (kuvat) pysyvästi.
+# Palautus: lataa julkaisusta img-….tar ja pura säilön juuressa: tar -xf img-….tar → img/YYYY-MM/… (projektin claude/kuvapankki.md).
+on:
+  schedule:
+    - cron: '41 3 * * 3'      # keskiviikkoisin 03.41 UTC (keruu :23)
+  workflow_dispatch:
+    inputs:
+      paivat:
+        description: 'Säilöön jäävät päivät (vähintään 23)'
+        required: false
+        default: '23'
+      kokeilu:
+        description: 'Kokeilu: näytä mitä siirrettäisiin, älä muuta mitään'
+        type: boolean
+        default: false
+permissions:
+  contents: write
+concurrency: kuvapankki       # sama jono kuin keruulla: keruu odottaa siirron ajan
+jobs:
+  siirto:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      GIT_LITERAL_PATHSPECS: '1'
+      KOKEILU: ${{ github.event_name == 'workflow_dispatch' && inputs.kokeilu && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+      - name: Valitse ja pakkaa vanhat kuvat
+        env:
+          PAIVAT: ${{ inputs.paivat || '23' }}
+        run: |
+          set -euo pipefail
+          [[ "$PAIVAT" =~ ^[0-9]+$ ]] && [ "$PAIVAT" -ge 23 ] || { echo "paivat vähintään 23 (Yön kelaus näyttää 21 yötä)"; exit 1; }
+          mkdir -p _siirto
+          python3 - <<'EOF'
+          import datetime as dt, json, os, re
+          from zoneinfo import ZoneInfo
+          p = int(os.environ['PAIVAT'])
+          raja = (dt.datetime.now(ZoneInfo('Europe/Helsinki')).date() - dt.timedelta(days=p)).strftime('%Y%m%d')
+          # kuvan nimi img/YYYY-MM/<kuvasuunta>_PPPPKKPP-HHMM.jpg (Suomen aikaa); muut tiedostot jäävät aina säilöön
+          rx = re.compile(r'^img/(\d{4}-\d{2})/[^/]+_(\d{8})-\d{4}\.jpg$')
+          kk = {}
+          jaa = muut = jaa_b = 0
+          for d, _, fs in os.walk('img'):
+              for f in fs:
+                  q = os.path.join(d, f)
+                  m = rx.match(q)
+                  if not m:
+                      muut += 1
+                      continue
+                  if m.group(2) < raja:
+                      kk.setdefault(m.group(1), []).append((m.group(2), q, os.path.getsize(q)))
+                  else:
+                      jaa += 1
+                      jaa_b += os.path.getsize(q)
+          erat, kaikki = [], []
+          for k in sorted(kk):
+              L = sorted(kk[k], key=lambda x: x[1])
+              pv = sorted(x[0] for x in L)
+              tar = 'img-%s-%s.tar' % (pv[0], pv[-1])
+              with open('_siirto/%s.txt' % tar, 'w') as o:
+                  o.write(''.join(x[1] + '\n' for x in L))
+              kaikki += [x[1] for x in L]
+              erat.append({'kk': k, 'tar': tar, 'n': len(L), 'mb': round(sum(x[2] for x in L) / 1e6, 1)})
+          with open('_siirto/poista.txt', 'w') as o:
+              o.write(''.join(x + '\n' for x in sorted(kaikki)))
+          json.dump(erat, open('_siirto/erat.json', 'w'), indent=1)
+          rivit = ['Siirretään kuvat ennen %s (säilöön jää %d päivää).' % (raja, p), '',
+                   '| Kuukausi | Paketti | Kuvia | Mt |', '|---|---|---|---|']
+          rivit += ['| %s | %s | %d | %.1f |' % (e['kk'], e['tar'], e['n'], e['mb']) for e in erat]
+          rivit += ['', 'Säilöön jää %d kuvaa, %.1f Mt (muita tiedostoja img/:ssä %d).' % (jaa, jaa_b / 1e6, muut)]
+          print('\n'.join(rivit))
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as o:
+              o.write('\n'.join(rivit) + '\n')
+          EOF
+          if [ "$KOKEILU" = 1 ]; then echo "Kokeilu: ei pakata eikä muuteta mitään"; exit 0; fi
+          for e in $(jq -r '.[].tar' _siirto/erat.json); do
+            tar -cf "_siirto/$e" -T "_siirto/$e.txt"
+            (cd _siirto && sha256sum "$e" > "$e.sha256")
+            echo "$e: $(tar -tf "_siirto/$e" | wc -l) kuvaa, $(du -m "_siirto/$e" | cut -f1) Mt"
+          done
+      - name: Julkaise ja tarkista
+        if: env.KOKEILU != '1'
+        run: |
+          set -euo pipefail
+          git config user.name "keli-bot"
+          git config user.email "keli-bot@users.noreply.github.com"
+          [ "$(jq length _siirto/erat.json)" -gt 0 ] || { echo "Ei siirrettäviä kuvia"; exit 0; }
+          E=$(git hash-object -w -t tree /dev/null)
+          for kk in $(jq -r '.[].kk' _siirto/erat.json | sort -u); do
+            T="kuvat-$kk"
+            if ! gh release view "$T" >/dev/null 2>&1; then
+              # tagi tyhjään committiin (ei tiedostoja), jotta julkaisu ei pidä vanhoja kuvia säilön historiassa
+              if [ -z "$(git ls-remote --tags origin "refs/tags/$T")" ]; then
+                C=$(git commit-tree "$E" -m "Julkaisun $T ankkuri (tyhjä commit, ei tiedostoja)")
+                git push -q origin "$C:refs/tags/$T"
+              fi
+              gh release create "$T" --verify-tag --title "Kuvapankki $kk" \
+                --notes "Kuvapankin kuvat kuukaudelta $kk (ks1). Kuvat siirretään tänne viikoittain, kun ne ovat yli 23 vrk vanhoja: img-PPPPKKPP-PPPPKKPP.tar sisältää polut img/$kk/… (pura säilön juuressa: tar -xf). Tarkistussumma .sha256. Merkinnät labels-$kk.csv (sama kuin säilön data/labels-$kk.csv siirtohetkellä). Lähde: Fintraffic / digitraffic.fi, CC BY 4.0."
+            fi
+          done
+          rm -rf _tarkistus && mkdir _tarkistus
+          for row in $(jq -r '.[] | "\(.kk);\(.tar)"' _siirto/erat.json); do
+            kk=${row%%;*}; e=${row#*;}; T="kuvat-$kk"
+            F=("_siirto/$e" "_siirto/$e.sha256")
+            if [ -f "data/labels-$kk.csv" ]; then cp "data/labels-$kk.csv" "_siirto/labels-$kk.csv"; F+=("_siirto/labels-$kk.csv"); fi
+            ok=0
+            for i in 1 2 3; do
+              gh release upload "$T" "${F[@]}" --clobber || { sleep $((i*20)); continue; }
+              rm -f "_tarkistus/$e"
+              gh release download "$T" -p "$e" -D _tarkistus --clobber || { sleep $((i*20)); continue; }
+              a=$(sha256sum "_siirto/$e" | cut -d' ' -f1); b=$(sha256sum "_tarkistus/$e" | cut -d' ' -f1)
+              if [ "$a" = "$b" ] && diff -q <(sort "_siirto/$e.txt") <(tar -tf "_tarkistus/$e" | sort) >/dev/null; then ok=1; break; fi
+              echo "Tarkistus ei täsmännyt ($e, yritys $i)"; sleep $((i*20))
+            done
+            [ "$ok" = 1 ] || { echo "Paketti $e ei tarkistunut – kuvia ei poisteta"; exit 1; }
+            echo "Tarkistettu: $T / $e ($a)"
+          done
+      - name: Poista siirretyt kuvat ja tiivistä historia
+        if: env.KOKEILU != '1'
+        run: |
+          set -euo pipefail
+          git config user.name "keli-bot"
+          git config user.email "keli-bot@users.noreply.github.com"
+          n=$(grep -c . _siirto/poista.txt || true)
+          for i in 1 2 3; do
+            git fetch -q --depth 1 origin main
+            base=$(git rev-parse origin/main)
+            git checkout -q -f --detach "$base"
+            if [ "${n:-0}" -gt 0 ]; then git rm -q --cached --pathspec-from-file=_siirto/poista.txt; fi
+            tree=$(git write-tree)
+            new=$(git commit-tree "$tree" -m "Kuvapankki tiivistetty $(date -u +%Y-%m-%d): $n vanhaa kuvaa siirretty julkaisuun (kuvat-YYYY-MM), merkinnät ennallaan (edellinen kärki $base)")
+            # varmistus: ainoa muutos on siirrettyjen kuvien poisto
+            git diff --no-renames --name-status "$base" "$new" > _muutos.txt
+            if grep -qv '^D' _muutos.txt; then echo "Muita muutoksia kuin poistoja – keskeytetään"; cat _muutos.txt | head; exit 1; fi
+            if ! diff -q <(cut -f2 _muutos.txt | sort) <(sort _siirto/poista.txt) >/dev/null; then echo "Poistot eivät täsmää listaan – keskeytetään"; exit 1; fi
+            # --force-with-lease: jos säilö muuttui välissä, ei ylikirjoiteta vaan yritetään uudelleen
+            if git push -q --force-with-lease=main:"$base" origin "$new:refs/heads/main"; then
+              echo "Valmis: $n kuvaa poistettu, historia korvattu (kärki oli $base)"
+              echo "Valmis: $n kuvaa poistettu säilöstä, historia tiivistetty." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "Säilö muuttui välissä – uusi yritys ($i)"; sleep 30
+          done
+          exit 1
