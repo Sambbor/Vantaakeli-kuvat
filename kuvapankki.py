@@ -72,10 +72,16 @@ def img_bytes():
     return n
 
 
-def get(url, raw=False, timeout=40, tries=3):
+# hu1 (24.12.2026, huolto): ajon kaksi päähakua (kuvien ajat ja asemien mittaukset) sinnittelevät 5 yritystä, tauot yhteensä noin
+# 2,5 min. Lyhyt Digitrafficin katko (22.12. klo 10.23, HTTP 503) vei koko tunnin kuvat. Yksittäiset kuvat kuten ennen (3 yritystä).
+# Palautus: wait=PITKA pois main-funktiosta.
+PITKA = (5, 15, 45, 90)
+
+
+def get(url, raw=False, timeout=40, wait=(5, 10)):
     # kt1 (8.12.2026, kooditarkastus): uusinta 5 s ja 10 s tauolla, jottei yksi Digitrafficin katkos kaada tunnin keruuta
     # (7.12. 19.23 ja 8.12. 08.23 jäivät pois). 4xx-virheitä (paitsi 429) ei yritetä uudelleen.
-    for i in range(tries):
+    for i in range(len(wait) + 1):
         try:
             req = urllib.request.Request(url, headers=HDR)
             with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -85,10 +91,10 @@ def get(url, raw=False, timeout=40, tries=3):
             return b if raw else json.loads(b)
         except Exception as e:
             code = getattr(e, 'code', None)
-            if i == tries - 1 or (code is not None and 400 <= code < 500 and code != 429):
+            if i >= len(wait) or (code is not None and 400 <= code < 500 and code != 429):
                 raise
             print('haku epäonnistui (%s), uusi yritys: %s' % (e, url[:90]), flush=True)
-            time.sleep(5 * (i + 1))
+            time.sleep(wait[i])
 
 
 def iso(t):
@@ -300,11 +306,11 @@ def main():
     stats = load(OUT + '/index.json', {'n': 0, 'bytes': 0, 'by_keli': {}, 'by_kind': {}, 'by_preset': {}})
     # kuvien ajat ja asemien mittaukset kerralla
     cam_t = {}
-    for s in get(DT + '/api/weathercam/v1/stations/data').get('stations', []):
+    for s in get(DT + '/api/weathercam/v1/stations/data', wait=PITKA).get('stations', []):
         for p in s.get('presets', []):
             cam_t[p['id']] = p.get('measuredTime')
     st_vals = {}
-    for s in get(DT + '/api/weather/v1/stations/data').get('stations', []):
+    for s in get(DT + '/api/weather/v1/stations/data', wait=PITKA).get('stations', []):
         st_vals[s['id']] = {v['name']: v for v in s.get('sensorValues', [])}
     # talvikeli mahdollinen: urakan asemien kylmin tienpinta ≤ +3 °C tai jollain asemalla muu kuin kuiva keli
     own = {c['station'] for c in cams if c.get('station') in st_vals}
