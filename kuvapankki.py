@@ -242,10 +242,10 @@ def station_label(sv):
     order = (lane,) + tuple(n for n in (1, 2, 3, 4) if n != lane)
     lv = lambda base: next((x for x in (lane_val(v1, base, (n,)) for n in order) if x is not None), None)
     tr_k = next((k for k in (lane_key(v1, 'TIE', (n,)) for n in order) if k and v1.get(k) is not None), None)
-    fr_t = [parse_t(kt(k)) for k in fr_k if kt(k)]
+    fr_t = [parse_t(kt(k)) for k in fr_k]
     return {
         'st_t': iso(max(ts)) if ts else None,
-        'lane': lane if tr_k else None, 'tr_t': kt(tr_k), 'fric_t': iso(min(fr_t)) if fr_t else None,
+        'lane': lane if tr_k else None, 'tr_t': kt(tr_k), 'fric_t': iso(min(fr_t)) if fr_t and None not in fr_t else None,
         'keli_t': kt(keli_k) if keli is not None else None,
         'keli': keli, 'keli_fi': KELI_FI.get(keli, ''), 'keli2': val('KELI_2'),
         'warn': max(warns, key=lambda w: rank.get(w, 0)) if warns else None,
@@ -365,7 +365,9 @@ def main():
             small = im.resize((40, 22), Image.BOX)
             px = list(small.getdata())
             mean_L = round(sum(0.299 * r + 0.587 * g + 0.114 * b for r, g, b in px) / len(px), 1)
-            rel = '%s/%s/%s_%s.jpg' % (IMG, month, pid, datetime.fromtimestamp(mt, TZ).strftime('%Y%m%d-%H%M'))
+            # cx1 (26.12.2026): talviaikaan siirryttäessä tunti 03 toistuu; jälkimmäisen tunnin kuvan nimeen tulee b, ettei se korvaa edellistä
+            ot = datetime.fromtimestamp(mt, TZ)
+            rel = '%s/%s/%s_%s%s.jpg' % (IMG, month, pid, ot.strftime('%Y%m%d-%H%M'), 'b' if ot.fold else '')
             os.makedirs(os.path.dirname(rel), exist_ok=True)
             im.save(rel, 'JPEG', quality=JPEG_Q, optimize=True)
             size = os.path.getsize(rel)
@@ -377,10 +379,11 @@ def main():
         # kp5: label_ok vain, kun tienpinnan, kitkan ja kelin anturit (ne joita asemalla on) ovat kaikki enintään LABEL_MAX_MIN
         # min kuvan ajasta. Aiemmin riitti aseman uusin mittaus (st_t), jolloin vanha tienpinta tai kitka saattoi päätyä oikeaksi
         # vastaukseksi. Palautus: st_ts = [parse_t(lab.get('st_t'))] if lab and lab.get('st_t') else []
-        st_ts = [parse_t(lab.get(k)) for k in ('tr_t', 'fric_t', 'keli_t') if lab and lab.get(k)]
+        # cx1 (26.12.2026): jos mittausarvo on mutta sen aika puuttuu, label_ok = 0. Kokonaan puuttuva anturi ei haittaa.
+        st_ts = [parse_t(lab.get(k + '_t')) for k in ('tr', 'fric', 'keli') if lab and lab.get(k) is not None]
         row = {'t': iso(now), 'file': rel, 'kind': c['kind'], 'cam': c['cam'], 'preset': pid, 'dir': c['dir'], 'road': c['road'],
                'img_t': iso(mt), 'station': c['station'], 'dist_m': c['dist_m'],
-               'label_ok': 1 if st_ts and all(abs(x - mt) <= LABEL_MAX_MIN * 60 for x in st_ts) else 0,
+               'label_ok': 1 if st_ts and all(x is not None and abs(x - mt) <= LABEL_MAX_MIN * 60 for x in st_ts) else 0,
                'sun': sun, 'mean_L': mean_L, 'reason': reason, 'v': VERSION}
         row.update(lab or {})
         rows.append(row)
